@@ -145,6 +145,59 @@ def test_json_adds_the_selection_to_the_report(repo) -> None:
     assert data["selected"]["basis"] == {"README.md": "no-tests-needed", "src/a.py": "import-graph"}
 
 
+def test_docs_only_change_does_not_warn_about_a_full_run(repo) -> None:
+    _git(repo, "switch", "-q", "main")
+    docs = {
+        "README.md": "Updated docs\n",
+        "docs/guide.adoc": "= Guide\n",
+        "content/docs/intro.mdx": "# Introduction\n",
+    }
+    _write(repo, docs)
+    _git(repo, "add", "-A")
+
+    table = _run(repo, "--staged")
+    assert table.exit_code == 0, table.output
+    output = " ".join(table.stdout.split())
+    assert "3 changed file(s) are documentation: no tests needed." in output
+    assert "run the full suite" not in output
+
+    listed = _run(repo, "--staged", "--format", "list")
+    assert listed.exit_code == 0, listed.output
+    assert listed.stdout == ""
+    assert _err(listed) == ""
+
+    report = _run(repo, "--staged", "--format", "json")
+    assert report.exit_code == 0, report.output
+    data = json.loads(report.stdout)
+    assert data["run_all"] is False
+    assert data["unknown_files"] == []
+    assert data["selected"]["basis"] == dict.fromkeys(docs, "no-tests-needed")
+
+
+def test_an_unreached_source_still_warns_about_a_full_run(repo) -> None:
+    _git(repo, "switch", "-q", "main")
+    _write(repo, {"src/b.py": "B = 2\n", "README.md": "Updated docs\n"})
+    _git(repo, "add", "-A")
+
+    table = _run(repo, "--staged")
+    assert table.exit_code == 0, table.output
+    output = " ".join(table.stdout.split())
+    assert "run the full suite to be safe: src/b.py" in output
+    assert "documentation: no tests needed" in output
+    assert "README.md" not in output
+
+    listed = _run(repo, "--staged", "--format", "list")
+    assert listed.exit_code == 0, listed.output
+    assert listed.stdout == ""
+    assert _err(listed).startswith("Run every test: src/b.py: no coverage")
+
+    report = _run(repo, "--staged", "--format", "json")
+    assert report.exit_code == 0, report.output
+    data = json.loads(report.stdout)
+    assert data["run_all"] is True
+    assert data["unknown_files"] == ["src/b.py"]
+
+
 def test_a_lockfile_change_runs_its_ecosystem_tests_and_says_why(repo) -> None:
     _write(repo, {"uv.lock": "lock\n"})
     _git(repo, "add", "-A")
@@ -249,6 +302,9 @@ def test_a_bad_config_cannot_evaluate(repo) -> None:
     assert data["message"].startswith("tests.full_run_on must be a list")
     args = _run(repo, "main...feat", "--format", "args")
     assert args.exit_code == 2 and args.stdout == ""
+    table = _run(repo, "main...feat")
+    assert table.exit_code == 0, table.output
+    assert "run the full suite to be safe: README.md" in " ".join(table.stdout.split())
 
 
 def test_config_extends_the_full_run_triggers(repo) -> None:
@@ -274,6 +330,7 @@ def test_list_prints_one_test_per_line(repo) -> None:
     result = _run(repo, "main...feat", "--format", "list")
     assert result.exit_code == 0, result.output
     assert result.stdout == "tests/test_a.py\n"
+    assert _err(result) == ""
 
 
 def test_list_says_run_everything_in_one_line_instead_of_a_partial_list(repo) -> None:

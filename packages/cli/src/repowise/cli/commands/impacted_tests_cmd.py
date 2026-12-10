@@ -165,7 +165,13 @@ def _read_change(repo_path, revspec: str | None, staged: bool, fmt: str, explain
     """``(change set, selection config or None)``, or :class:`CannotEvaluateError`."""
     from repowise.core.ci.base import in_ci
 
-    config = _selection_config(repo_path) if explain or fmt in ("json", "args", "list") else None
+    try:
+        config = _selection_config(repo_path)
+    except CannotEvaluateError:
+        if fmt != "table" or explain:
+            raise
+        # A plain table can still report the collected evidence without a selection.
+        config = None
     root = str(repo_root(str(repo_path)))
     if revspec is None and not staged and in_ci():
         # In CI the change to test is the pull request's, not the staged index.
@@ -246,6 +252,13 @@ def _machine_test_ids(result: dict) -> list[str]:
     return [i for i in ids if not (i in seen or seen.add(i))]
 
 
+def _unknown_files(result: dict) -> list[str]:
+    selection = result.get("selection")
+    if selection is None:
+        return result["unknown"]
+    return sorted(path for path, basis in selection.basis.items() if basis == "unknown")
+
+
 def _render(
     result: dict,
     fmt: str,
@@ -279,9 +292,9 @@ def _render(
             click.echo(tid)
         if result["no_index"]:
             err_console.print("[yellow]No index - run `repowise init`.[/yellow]")
-        elif result["unknown"]:
+        elif unknown := _unknown_files(result):
             err_console.print(
-                f"[yellow]{len(result['unknown'])} changed file(s) have no per-test coverage, no "
+                f"[yellow]{len(unknown)} changed file(s) have no per-test coverage, no "
                 f"test reaching them in the graph and no paired test; run the full suite "
                 f"to be safe.[/yellow]"
             )
@@ -396,7 +409,7 @@ def _render_selection(
                 for tid, info in result["covered"].items()
             ],
             "inferred_tests": result["inferred"],
-            "unknown_files": result["unknown"],
+            "unknown_files": _unknown_files(result),
             "indexed_commit": result["indexed_commit"],
             "map_current": result["map_current"],
             "matched_by_file": result.get("matched_by_file", []),
@@ -426,7 +439,13 @@ def _render_table(result: dict) -> None:
     _print_map_state(result)
     _print_covered(result)
     _print_inferred(result["inferred"])
-    _print_unknown(result["unknown"])
+    unknown = _unknown_files(result)
+    _print_unknown(unknown)
+    if selection := result.get("selection"):
+        if selection.run_all and not unknown:
+            console.print("[yellow]Run every test.[/yellow]")
+        for reason in selection.reasons:
+            console.print(escape(reason))
 
 
 def _print_map_state(result: dict) -> None:
