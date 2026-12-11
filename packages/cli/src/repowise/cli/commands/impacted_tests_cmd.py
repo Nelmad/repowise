@@ -180,13 +180,16 @@ def _read_change(repo_path, revspec: str | None, staged: bool, fmt: str, explain
 
 
 def _selection_config(repo_path):
-    from repowise.core.analysis.test_selection import TestSelectionConfig
+    from repowise.core.analysis.test_selection import TestSelectionConfig, full_run_on_spec
     from repowise.core.repo_config import RepoConfigError, load_repo_config
 
     try:
-        return TestSelectionConfig.from_repo_config(load_repo_config(repo_path))
-    except (RepoConfigError, ValueError) as exc:
+        config = TestSelectionConfig.from_repo_config(load_repo_config(repo_path))
+        # Validate globs here so invalid patterns also use the config fallback.
+        full_run_on_spec(config.full_run_on)
+    except (RepoConfigError, OSError, TypeError, ValueError) as exc:
         raise CannotEvaluateError("config_invalid", str(exc)) from exc
+    return config
 
 
 async def _collect(
@@ -426,7 +429,8 @@ def _render_selection(
 
 
 def _render_table(result: dict) -> None:
-    if result["no_index"]:
+    selection = result.get("selection")
+    if result["no_index"] and selection is None:
         console.print("[yellow]No index yet - run `repowise init` first.[/yellow]")
         return
 
@@ -436,12 +440,14 @@ def _render_table(result: dict) -> None:
         console.print("[dim]No changed source lines in this diff.[/dim]")
         return
 
-    _print_map_state(result)
-    _print_covered(result)
-    _print_inferred(result["inferred"])
+    if not result["no_index"]:
+        _print_map_state(result)
+        _print_covered(result)
+        changed = result["query_lines"]
+        _print_inferred([row for row in result["inferred"] if row["source_file"] in changed])
     unknown = _unknown_files(result)
     _print_unknown(unknown)
-    if selection := result.get("selection"):
+    if selection is not None:
         if selection.run_all and not unknown:
             console.print("[yellow]Run every test.[/yellow]")
         for reason in selection.reasons:
@@ -457,7 +463,7 @@ def _print_map_state(result: dict) -> None:
             "when that file is ingested. "
             "Falling back to the dependency graph and filename patterns below."
         )
-    elif by_file := result.get("matched_by_file"):
+    elif result.get("selection") is None and (by_file := result.get("matched_by_file")):
         console.print(
             "[yellow]The test-to-code map was measured at another commit[/yellow], so "
             f"covering tests of {len(by_file)} changed file(s) are matched by file, not "
@@ -466,7 +472,12 @@ def _print_map_state(result: dict) -> None:
 
 
 def _print_covered(result: dict) -> None:
-    covered = result["covered"]
+    changed = result["query_lines"]
+    covered = {
+        tid: paths
+        for tid, info in result["covered"].items()
+        if (paths := [path for path in info["source_files"] if path in changed])
+    }
     if not covered:
         if not result["map_empty"]:
             console.print("[dim]No recorded test covers the changed lines directly.[/dim]")
@@ -474,9 +485,9 @@ def _print_covered(result: dict) -> None:
     table = Table(title="Tests covering the changed lines")
     table.add_column("Test", style="green")
     table.add_column("Changed file(s) it covers")
-    for tid, info in sorted(covered.items()):
+    for tid, paths in sorted(covered.items()):
         # Paths and test ids are text, not markup: rich drops a Next.js `[slug]` segment.
-        table.add_row(escape(tid), escape("\n".join(info["source_files"])))
+        table.add_row(escape(tid), escape("\n".join(paths)))
     console.print(table)
     console.print(
         f"[green]{len(covered)} test(s)[/green] directly cover the change "

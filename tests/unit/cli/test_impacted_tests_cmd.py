@@ -252,6 +252,19 @@ def test_no_index_runs_everything(repo) -> None:
     assert "No index" in _err(result)
 
 
+def test_table_explains_a_docs_only_change_without_an_index(repo) -> None:
+    (repo / ".repowise" / "wiki.db").unlink()
+    _git(repo, "switch", "-q", "main")
+    _write(repo, {"README.md": "Updated docs\n"})
+    _git(repo, "add", "--", "README.md")
+
+    result = _run(repo, "--staged")
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.stdout.split())
+    assert "documentation: no tests needed" in output
+    assert "repowise init" not in output
+
+
 def _move_main(repo, files: dict[str, str]) -> None:
     """main moves past the indexed commit, and the branch is rebased onto it."""
     _git(repo, "switch", "-q", "main")
@@ -293,15 +306,29 @@ def test_in_ci_the_default_change_is_the_pull_requests(repo) -> None:
     assert "No change against staged changes; nothing to select from." in _err(local)
 
 
-def test_a_bad_config_cannot_evaluate(repo) -> None:
-    _write(repo, {".repowise/config.yaml": "tests:\n  full_run_on: schema/**\n"})
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ("tests:\n  full_run_on: schema/**\n", "tests.full_run_on must be a list"),
+        ("tests:\n  full_run_on: ['!']\n", "Invalid git pattern"),
+    ],
+)
+def test_a_bad_config_cannot_evaluate(repo, config, message) -> None:
+    _write(repo, {".repowise/config.yaml": config})
     result = _run(repo, "main...feat", "--format", "json")
     assert result.exit_code == 2
     data = json.loads(result.stdout)
     assert data["error"] == "config_invalid"
-    assert data["message"].startswith("tests.full_run_on must be a list")
+    assert message in data["message"]
     args = _run(repo, "main...feat", "--format", "args")
     assert args.exit_code == 2 and args.stdout == ""
+    table = _run(repo, "main...feat")
+    assert table.exit_code == 0, table.output
+    assert "run the full suite to be safe: README.md" in " ".join(table.stdout.split())
+
+
+def test_table_keeps_the_caveat_when_config_cannot_be_read(repo) -> None:
+    (repo / ".repowise" / "config.yaml").mkdir()
     table = _run(repo, "main...feat")
     assert table.exit_code == 0, table.output
     assert "run the full suite to be safe: README.md" in " ".join(table.stdout.split())
@@ -425,6 +452,51 @@ def test_a_doc_a_test_reads_selects_that_test(repo) -> None:
     result = _run(repo, "main...feat", "--format", "args")
     assert result.stdout == "tests/test_a.py tests/test_readme.py\n"
     assert "README.md changed: it is named by tests/test_readme.py; 1 test file(s)" in _err(result)
+
+
+def test_table_does_not_label_a_docs_reader_as_a_changed_test(repo) -> None:
+    _land_on_main(repo, {"tests/test_readme.py": 'README = "README.md"\n'})
+    _git(repo, "switch", "-q", "main")
+    _write(repo, {"README.md": "Updated docs\n"})
+    _git(repo, "add", "--", "README.md")
+
+    result = _run(repo, "--staged")
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.stdout.split())
+    assert "README.md changed: it is named by tests/test_readme.py" in output
+    assert "changed-test" not in output
+
+
+async def test_table_reports_file_based_coverage_once(repo) -> None:
+    from repowise.core.analysis.health.coverage import TestCoverage
+    from repowise.core.persistence.crud import save_test_coverage
+
+    db = (repo / ".repowise" / "wiki.db").as_posix()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db}")
+    async with async_sessionmaker(engine)() as session:
+        await save_test_coverage(
+            session,
+            "r1",
+            [
+                TestCoverage(
+                    test_id="tests/test_a.py::test_a",
+                    file_path="src/a.py",
+                    covered_lines=[1],
+                    test_file="tests/test_a.py",
+                    source_format="coverage.py",
+                )
+            ],
+            source_format="coverage.py",
+            ingested_commit_sha="f" * 40,
+        )
+        await session.commit()
+    await engine.dispose()
+
+    result = await asyncio.to_thread(_run, repo, "main...feat")
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.stdout.split())
+    assert output.count("was measured at another commit") == 1
+    assert "changed file(s) are matched by file" in output
 
 
 def test_a_doc_named_by_code_no_test_reaches_runs_everything(repo) -> None:
@@ -775,7 +847,11 @@ def test_the_tables_print_bracketed_paths_as_written(monkeypatch) -> None:
         for i in range(mod._TABLE_CANDIDATES + 1)
     ]
     mod._print_covered(
-        {"covered": {"tests/[slug].test.ts::renders": {"source_files": [page]}}, "map_empty": False}
+        {
+            "covered": {"tests/[slug].test.ts::renders": {"source_files": [page]}},
+            "map_empty": False,
+            "query_lines": {page: {1}},
+        }
     )
     mod._print_inferred(many)
     mod._print_unknown(["app/[locale]/layout.tsx"])
